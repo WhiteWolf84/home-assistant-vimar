@@ -388,3 +388,16 @@ def test_the_session_id_is_not_logged_with_a_refused_request(link, caplog):
         assert link.execute_sql("SELECT 1") is None
 
     assert SESSION not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("areas", "groups"),
+    [([1], "00000001"), ([3], "00000100"), ([1, 2, 3], "00000111"), ([1, 2, 3, 4], "00001111")],
+)
+def test_sai2_command_addresses_every_area_in_one_request(link, areas, groups):
+    sent = _capture(link)
+
+    assert link.set_sai2_areas_status(0, areas, "0000") == "DPCM-0000"
+
+    assert len(sent) == 1
+    assert [el.text for el in _elements(sent[0], "groups")] == [groups]

@@ -376,7 +376,17 @@ class VimarLink:
         return outcome
 
     def set_sai2_status(self, command: int, area_index: int, pin: str) -> str | None:
-        """Send SAI2 alarm command via dedicated SOAP service.
+        """Send a SAI2 command to one area; see set_sai2_areas_status."""
+        return self.set_sai2_areas_status(command, [area_index], pin)
+
+    def set_sai2_areas_status(self, command: int, area_indexes: list[int], pin: str) -> str | None:
+        """Send one SAI2 command to one or more areas via the dedicated SOAP service.
+
+        <groups> is a bitmask, one bit per area, and the control unit carries
+        the command out on every area whose bit is set. Confirmed on hardware
+        on 2026-12-25: groups=00000111 armed (INT) and then disarmed three
+        areas with one PIN check and one command each time, and all three read
+        the new state 3.2 s after it.
 
         Uses service-vimarsai2allgroupsset, forwarding the PIN in each request.
         IMPORTANT (confirmed on hardware): this service returns DPCM-0000 even
@@ -386,7 +396,7 @@ class VimarLink:
 
         Args:
             command: 0=OFF (disarm), 1=ON, 2=INT, 3=PAR
-            area_index: 1-based area number (1, 2, 3, ...)
+            area_indexes: 1-based area numbers (1, 2, 3, ...)
             pin: SAI alarm PIN code (forwarded to the control unit)
 
         Returns:
@@ -394,8 +404,11 @@ class VimarLink:
             server gave no usable response.
         """
         # Build bitmask: area 1 = "00000001", area 2 = "00000010", etc.
-        bitmask = 1 << (area_index - 1)
+        bitmask = 0
+        for area_index in area_indexes:
+            bitmask |= 1 << (area_index - 1)
         groups_str = format(bitmask, "08b")
+        areas = ", ".join(str(area_index) for area_index in area_indexes)
 
         def envelope() -> str:
             return (
@@ -411,15 +424,15 @@ class VimarLink:
             )
 
         _LOGGER.debug(
-            "SAI2 SOAP: command=%d groups=%s (area %d)",
+            "SAI2 SOAP: command=%d groups=%s (area %s)",
             command,
             groups_str,
-            area_index,
+            areas,
         )
 
         # Never sent twice: see _send_command.
         response, _outcome = self._send_command(
-            envelope, f"SAI2 command {command} on area {area_index}", resend=False
+            envelope, f"SAI2 command {command} on area {areas}", resend=False
         )
         if response is None:
             _LOGGER.error("SAI2: no response from server")
@@ -438,9 +451,9 @@ class VimarLink:
         result_code = (result.text or "").strip() if result is not None else None
         if result_code != "DPCM-0000":
             _LOGGER.error(
-                "SAI2: command %d on area %d rejected, result=%s",
+                "SAI2: command %d on area %s rejected, result=%s",
                 command,
-                area_index,
+                areas,
                 result_code,
             )
         return result_code

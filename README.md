@@ -202,6 +202,7 @@ Each SAI2 area is exposed as an `alarm_control_panel` entity supporting:
 
 **Features:**
 - Multi-area support — each SAI2 group is a separate entity
+- **"All areas" panel** (with two or more areas) — arms or disarms every area with **one** command and one PIN check, in about the time of a single area. Use it to silence a siren quickly: the single panels run one after the other, each waiting for its own confirmation. The PIN must be enabled on **every** area, or the command is reported as not confirmed. It reads *disarmed* only when every area is; areas in different modes read *armed custom bypass*, and the `areas` attribute has the state of each one
 - **No global PIN stored** — the code is forwarded to the SAI2 control unit as the user PIN, so each person can use their own PIN and the panel logs the operation against the right user
 - **PIN validated up-front** via `service-vimarsai2authenticate`: a wrong PIN is reported immediately and clearly (the set command always acknowledges with `DPCM-0000`, even for a wrong PIN, so the response alone can't be trusted)
 - **Per-user PIN mapping** — a logged-in HA user with a mapped PIN arms/disarms with a single tap (no keypad); others and automations pass the code explicitly or use the fallback PIN

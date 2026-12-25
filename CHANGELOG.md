@@ -17,6 +17,16 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.M.
 > out of 84, the 83 entity_ids in common with the 2026-10-08 backup keep their
 > unique_ids, no warning or error from the integration after the restart.
 
+### Added
+
+- **SAI2 alarm: an "All areas" panel that commands every area with one request.** The panels of the single areas run one after the other, each waiting for its own confirmation: about 12 s for three areas, during which a siren set off by the last one keeps sounding. The new panel makes one PIN check, sends one command for all the areas and confirms them together. Tried on the plant on 2026-12-25 with a script, not yet with this panel: three areas, then four, armed (INT) and disarmed with one command each time, every area confirmed at the same reading, 2.6-5.2 s after the command. With the PIN check it took 3.5-4.3 s to disarm and 4.3-8.2 s to arm. How long a sounding siren takes to stop was not measured.
+  - It exists only with two or more areas and is a new entity: the entity_ids and unique_ids of the existing ones do not change, and neither does the way the single panels work.
+  - The rules are the same as for a single area: a PIN check right before every command, nothing reported as done until the control unit confirms it, no command sent twice. If an area does not confirm within 20 s, the error names it and the others show their real state.
+  - Arming leaves alone the areas already in the requested mode. Switching between armed modes takes two commands (the intermediate disarm, then the arm), each confirmed: at most about 40 s instead of 20 s.
+  - It reads `disarmed` only when every area is. An alarm in any area reads `triggered`; an unreadable area makes it `unknown`; areas in different modes read `armed_custom_bypass`. The `areas` attribute has the state of each one.
+  - **The PIN must be enabled on every area**, including the automation PIN: the control unit silently ignores the command on the others, and the action fails as not confirmed.
+  - **An action that targets the "SAI Alarm" device, or every alarm panel, now includes this panel too** and so commands the areas twice. Target the new panel alone instead.
+
 ### Verified on the plant (2026-11-10, beta `2026.11.1b0`)
 
 - **Covers, a new target while moving.** "30% then 70%" from closed: retargeted at 7%, STOP at 70%, 25.3 s after the start. "30% then 100%": retargeted at 6%, ran to the end stop with no STOP. Both confirmed by eye.

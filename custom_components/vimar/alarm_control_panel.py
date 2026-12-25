@@ -9,6 +9,7 @@ import hmac
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -29,7 +30,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_AUTOMATION_PIN, CONF_USER_PINS, DOMAIN
 from .const import DEVICE_TYPE_ALARM as CURR_PLATFORM
-from .sai2_ids import sai2_area_unique_ids
+from .sai2_ids import sai2_all_areas_unique_id, sai2_area_unique_ids
 from .vimar_coordinator import VimarDataUpdateCoordinator
 from .vimarlink.vimarlink import VimarLink, VimarProject, is_valid_sai2_bitmask
 
@@ -311,28 +312,30 @@ async def async_setup_entry(
             )
         )
 
-    if entities:
-        _LOGGER.info("Adding %d alarm_control_panel entities", len(entities))
-        async_add_entities(entities)
+    panels: list[_Sai2Panel] = [*entities]
+    if len(entities) > 1:
+        panels.append(
+            VimarAllAreasAlarmControlPanel(
+                coordinator,
+                entities,
+                user_pins,
+                automation_pin,
+                pin_cache,
+                sai2_all_areas_unique_id(coordinator.entity_unique_id_prefix or ""),
+            )
+        )
 
-    coordinator.devices_for_platform[CURR_PLATFORM] = entities
+    if panels:
+        _LOGGER.info("Adding %d alarm_control_panel entities", len(panels))
+        async_add_entities(panels)
+
+    coordinator.devices_for_platform[CURR_PLATFORM] = panels
 
 
-class VimarAlarmControlPanel(
-    CoordinatorEntity[VimarDataUpdateCoordinator], AlarmControlPanelEntity
-):
-    """Representation of a Vimar SAI2 alarm area.
+class _Sai2Panel(CoordinatorEntity[VimarDataUpdateCoordinator], AlarmControlPanelEntity):
+    """What the panel of one area and the panel of all of them have in common.
 
-    Each named SAI2 group (area) is exposed as one alarm_control_panel entity.
-    State is derived from the group's live DPADD_OBJECT.CURRENT_VALUE bitmask
-    (or the children dict from last discovery as a fallback).
-
-    The PIN is forwarded to the SAI2 control unit as the user code. A logged-in
-    HA user with a PIN mapped in the options arms/disarms with a single tap
-    (the PIN is resolved from their context.user_id); no keypad is shown. Users
-    without a mapped PIN, or automations without a user context, must pass the
-    code explicitly. No global PIN is stored, so each user uses their own SAI2
-    PIN and the control unit logs the operation against the right user.
+    The PIN handling, the actions offered and the way a failure is reported.
     """
 
     _attr_has_entity_name = True
@@ -347,6 +350,180 @@ class VimarAlarmControlPanel(
     # call). code_arm_required is irrelevant without a code format.
     _attr_code_arm_required = False
     _attr_code_format = None
+
+    _user_pins: dict[str, str]
+    _automation_pin: str
+    _pin_cache: _Sai2PinCache
+
+    @property
+    def _panel_name(self) -> str:
+        """Name of the panel in the title of a failure notification."""
+        raise NotImplementedError
+
+    @property
+    def _notification_id(self) -> str:
+        """Id of the failure notification of this panel."""
+        raise NotImplementedError
+
+    async def _send_sai2_command(self, mode: _Sai2Mode, code: str | None) -> None:
+        """Bring the area(s) of this panel to `mode`."""
+        raise NotImplementedError
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device info — all areas share the single SAI Alarm device."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, "sai2_alarm")},
+        )
+
+    async def async_alarm_disarm(self, code: str | None = None) -> None:
+        """Send disarm command."""
+        await self._send_sai2_command(_MODE_DISARM, code)
+
+    async def async_alarm_arm_home(self, code: str | None = None) -> None:
+        """Send arm home (INT) command."""
+        await self._send_sai2_command(_MODE_ARM_HOME, code)
+
+    async def async_alarm_arm_away(self, code: str | None = None) -> None:
+        """Send arm away (ON) command."""
+        await self._send_sai2_command(_MODE_ARM_AWAY, code)
+
+    async def async_alarm_arm_night(self, code: str | None = None) -> None:
+        """Send arm night (PAR) command."""
+        await self._send_sai2_command(_MODE_ARM_NIGHT, code)
+
+    def _resolve_user_pin(self) -> str | None:
+        """Return the SAI2 PIN to use when no explicit code was given.
+
+        Order: the mapped PIN for the HA user issuing this command (from the
+        call context set by HA), then the automation fallback PIN. Returns None
+        if neither is available (e.g. a user with no mapping and no fallback
+        configured). Trigger-based automations have no context user, so they
+        fall through to the automation PIN.
+        """
+        user_id = self._context.user_id if self._context else None
+        if user_id and (pin := self._user_pins.get(user_id)):
+            return pin
+        return self._automation_pin or None
+
+    async def _require_code(self, code: str | None) -> str:
+        """Return the PIN to use for a command, or fail without sending any."""
+        # Fall back to the logged-in HA user's mapped PIN when no code was
+        # typed (e.g. one-tap arming, or automations running as a user).
+        code = code or self._resolve_user_pin()
+        if not code:
+            await self._fail("sai2_no_pin_for_user", validation=True)
+        if not (code.isascii() and code.isdigit()):
+            # A SAI2 PIN is digits only, so anything else cannot be one: it is
+            # refused here, as a wrong PIN, without a request to the control
+            # unit - which would count it as an attempt - and without ever
+            # putting free text from a service call into the SOAP envelope.
+            await self._fail("sai2_wrong_pin", validation=True)
+        return code
+
+    async def _check_pin(self, vimarconnection: VimarLink, code: str, what: str) -> None:
+        """Check the PIN right before a command, or fail.
+
+        Every command gets its own check: a successful check seems to
+        authorise the command that follows it, so a check reused for another
+        command left that command acknowledged and never carried out (see
+        _Sai2PinCache). Only a wrong PIN found earlier in the same call is
+        reused, to fail at once without another attempt on the control unit.
+        """
+        started = time.monotonic()
+        context_id = self._context.id if self._context else None
+        auth = self._pin_cache.get(context_id, code)
+        rejected_earlier = auth is not None
+        if auth is None:
+            auth = await self.hass.async_add_executor_job(
+                vimarconnection.authenticate_sai2_pin, code
+            )
+            self._pin_cache.put(context_id, code, auth)
+        _LOGGER.debug(
+            "SAI2: %s authenticate -> %s in %.2fs%s",
+            what,
+            auth,
+            time.monotonic() - started,
+            " (rejected earlier in this call)" if rejected_earlier else "",
+        )
+        if auth is None:
+            await self._fail("sai2_no_response")
+        if auth == _SAI2_WRONG_PIN:
+            # Definitive rejection: the centrale really refused this PIN.
+            await self._fail("sai2_wrong_pin", validation=True)
+        if auth != _SAI2_OK:
+            # Not OK and not the wrong-PIN code: the SAI2 service/session
+            # was transiently unavailable (vimarlink already retried once
+            # after a re-login). Don't blame the PIN — ask to retry.
+            await self._fail("sai2_auth_unavailable", placeholders={"code": auth})
+
+    async def _fail_command(self, result_code: str | None) -> NoReturn:
+        """Notify + raise for a server-rejected command (PIN already validated).
+
+        Covers transport-level failures only: no response, or a result code
+        other than DPCM-0000. A wrong PIN is handled earlier by the
+        authenticate_sai2_pin() pre-check.
+        """
+        if result_code is None:
+            await self._fail("sai2_no_response")
+        await self._fail("sai2_command_rejected", placeholders={"code": result_code})
+
+    async def _fail(
+        self,
+        key: str,
+        *,
+        validation: bool = False,
+        placeholders: dict[str, str] | None = None,
+    ) -> NoReturn:
+        """Show a persistent notification and raise the matching error.
+
+        The toast from a raised exception is easy to miss, so we also create a
+        persistent notification (localized to the user's language) that stays
+        in the notification panel until dismissed. One stable notification id
+        per panel means a new failure replaces the previous one.
+        """
+        message = await self._localized_exception(key, placeholders)
+        persistent_notification.async_create(
+            self.hass,
+            message,
+            title=f"SAI Alarm — {self._panel_name}",
+            notification_id=self._notification_id,
+        )
+        exc = ServiceValidationError if validation else HomeAssistantError
+        raise exc(
+            translation_domain=DOMAIN,
+            translation_key=key,
+            translation_placeholders=placeholders,
+        )
+
+    async def _localized_exception(self, key: str, placeholders: dict[str, str] | None) -> str:
+        """Return the translated exception message for the current HA language."""
+        translations = await translation.async_get_translations(
+            self.hass, self.hass.config.language, "exceptions", {DOMAIN}
+        )
+        message = translations.get(f"component.{DOMAIN}.exceptions.{key}.message")
+        if not message:
+            return key
+        if placeholders:
+            with contextlib.suppress(KeyError, IndexError):
+                message = message.format(**placeholders)
+        return message
+
+
+class VimarAlarmControlPanel(_Sai2Panel):
+    """Representation of a Vimar SAI2 alarm area.
+
+    Each named SAI2 group (area) is exposed as one alarm_control_panel entity.
+    State is derived from the group's live DPADD_OBJECT.CURRENT_VALUE bitmask
+    (or the children dict from last discovery as a fallback).
+
+    The PIN is forwarded to the SAI2 control unit as the user code. A logged-in
+    HA user with a PIN mapped in the options arms/disarms with a single tap
+    (the PIN is resolved from their context.user_id); no keypad is shown. Users
+    without a mapped PIN, or automations without a user context, must pass the
+    code explicitly. No global PIN is stored, so each user uses their own SAI2
+    PIN and the control unit logs the operation against the right user.
+    """
 
     def __init__(
         self,
@@ -382,6 +559,44 @@ class VimarAlarmControlPanel(
         # Monotonic time of the last command sent to this area (see
         # _RECENT_COMMAND_SECONDS); None until the first one.
         self._last_command_at: float | None = None
+
+    # Called after every state change of this area: the panel of all the areas
+    # derives its own state from it. None when there is no such panel.
+    on_state_change: Callable[[], None] | None = None
+
+    @property
+    def _panel_name(self) -> str:
+        return str(self._attr_name)
+
+    @property
+    def _notification_id(self) -> str:
+        return f"vimar_sai2_{self._group_id}"
+
+    @property
+    def group_id(self) -> str:
+        """Web server object ID of the area."""
+        return self._group_id
+
+    @property
+    def area_index(self) -> int:
+        """Number of the area on the control unit."""
+        return self._area_index
+
+    @property
+    def area_name(self) -> str:
+        """Name of the area on the control unit."""
+        return str(self._group_data.get("name", "?"))
+
+    def _write_state(self) -> None:
+        """Publish the state, here and on the panel of all the areas.
+
+        An area disabled in the entity registry has no hass and publishes
+        nothing, but the panel of all the areas still commands it.
+        """
+        if self.hass is not None:
+            self.async_write_ha_state()
+        if self.on_state_change is not None:
+            self.on_state_change()
 
     @property
     def available(self) -> bool:
@@ -471,32 +686,13 @@ class VimarAlarmControlPanel(
     @callback
     def _handle_coordinator_update(self) -> None:
         """Leave the unknown state as soon as a poll brings a real value."""
-        if self._state_unknown and self._current_raw() is not None:
-            self._state_unknown = False
+        self.leave_unknown_if_read()
         super()._handle_coordinator_update()
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info — all areas share the single SAI Alarm device."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, "sai2_alarm")},
-        )
-
-    async def async_alarm_disarm(self, code: str | None = None) -> None:
-        """Send disarm command."""
-        await self._send_sai2_command(_MODE_DISARM, code)
-
-    async def async_alarm_arm_home(self, code: str | None = None) -> None:
-        """Send arm home (INT) command."""
-        await self._send_sai2_command(_MODE_ARM_HOME, code)
-
-    async def async_alarm_arm_away(self, code: str | None = None) -> None:
-        """Send arm away (ON) command."""
-        await self._send_sai2_command(_MODE_ARM_AWAY, code)
-
-    async def async_alarm_arm_night(self, code: str | None = None) -> None:
-        """Send arm night (PAR) command."""
-        await self._send_sai2_command(_MODE_ARM_NIGHT, code)
+    def leave_unknown_if_read(self) -> None:
+        """Leave the unknown state if the last poll read a real value."""
+        if self._state_unknown and self._current_raw() is not None:
+            self._state_unknown = False
 
     def _begin_transition(self, mode: _Sai2Mode) -> None:
         """Show ARMING / DISARMING until the control unit confirms `mode`.
@@ -510,13 +706,20 @@ class VimarAlarmControlPanel(
         """
         self._state_unknown = False
         self._pending_mode = mode
-        self.async_write_ha_state()
+        self._write_state()
 
     def _end_transition(self) -> None:
         """Leave ARMING / DISARMING, showing the cached (real) value."""
         if self._pending_mode is not None:
             self._pending_mode = None
-            self.async_write_ha_state()
+            self._write_state()
+
+    def _commanded_recently(self, project: VimarProject, now: float) -> bool:
+        """Return True if the live value may still be the pre-command one."""
+        return project.sai2_optimistic_until.get(self._group_id, 0.0) > now or (
+            self._last_command_at is not None
+            and now - self._last_command_at < _RECENT_COMMAND_SECONDS
+        )
 
     def _extend_guard(self, project: VimarProject, seconds: float) -> None:
         """Protect this area's cached value from polls for `seconds`, never less.
@@ -526,20 +729,6 @@ class VimarAlarmControlPanel(
         """
         guard = project.sai2_optimistic_until
         guard[self._group_id] = max(guard.get(self._group_id, 0.0), time.monotonic() + seconds)
-
-    def _resolve_user_pin(self) -> str | None:
-        """Return the SAI2 PIN to use when no explicit code was given.
-
-        Order: the mapped PIN for the HA user issuing this command (from the
-        call context set by HA), then the automation fallback PIN. Returns None
-        if neither is available (e.g. a user with no mapping and no fallback
-        configured). Trigger-based automations have no context user, so they
-        fall through to the automation PIN.
-        """
-        user_id = self._context.user_id if self._context else None
-        if user_id and (pin := self._user_pins.get(user_id)):
-            return pin
-        return self._automation_pin or None
 
     async def _send_sai2_command(self, mode: _Sai2Mode, code: str | None) -> None:
         """Send a command to the SAI2 area via service-vimarsai2allgroupsset.
@@ -566,17 +755,7 @@ class VimarAlarmControlPanel(
             HomeAssistantError: if no connection/area was available, the
                 server rejected the command, or it was not confirmed.
         """
-        # Fall back to the logged-in HA user's mapped PIN when no code was
-        # typed (e.g. one-tap arming, or automations running as a user).
-        code = code or self._resolve_user_pin()
-        if not code:
-            await self._fail("sai2_no_pin_for_user", validation=True)
-        if not (code.isascii() and code.isdigit()):
-            # A SAI2 PIN is digits only, so anything else cannot be one: it is
-            # refused here, as a wrong PIN, without a request to the control
-            # unit - which would count it as an attempt - and without ever
-            # putting free text from a service call into the SOAP envelope.
-            await self._fail("sai2_wrong_pin", validation=True)
+        code = await self._require_code(code)
 
         project = self.coordinator.vimarproject
         if project is None or project.sai2_groups is None:
@@ -595,10 +774,7 @@ class VimarAlarmControlPanel(
             is_disarm = mode.command == _MODE_DISARM.command
             # Taken before our own guard below: a guard still running, or a
             # command sent moments ago, means the live value may be stale.
-            recent_command = project.sai2_optimistic_until.get(self._group_id, 0.0) > started or (
-                self._last_command_at is not None
-                and started - self._last_command_at < _RECENT_COMMAND_SECONDS
-            )
+            recent_command = self._commanded_recently(project, started)
             # Guard the whole command up-front - PIN check, SOAP call and
             # confirmation - so neither a slow authenticate nor a slow set call
             # can let it lapse and a stale poll flip the panel back.
@@ -607,7 +783,9 @@ class VimarAlarmControlPanel(
                 # Validate the PIN up-front, before we touch any state: the set
                 # service accepts any PIN with DPCM-0000, authenticate reports
                 # a wrong one immediately and unambiguously.
-                await self._check_pin(vimarconnection, code, group["name"])
+                await self._check_pin(
+                    vimarconnection, code, f"area {self._area_index} ({group['name']})"
+                )
             except Exception:
                 # Nothing was sent and the cached value is still the real one:
                 # just release the up-front guard.
@@ -630,9 +808,7 @@ class VimarAlarmControlPanel(
                             live_label,
                         )
                         self._show_real_state(project, live)
-                        persistent_notification.async_dismiss(
-                            self.hass, f"vimar_sai2_{self._group_id}"
-                        )
+                        persistent_notification.async_dismiss(self.hass, self._notification_id)
                         return
                     _LOGGER.info(
                         "SAI2: area %d (%s) reads %s but was commanded moments ago; "
@@ -691,7 +867,9 @@ class VimarAlarmControlPanel(
                     )
                     if raw is None or _parse_sai2_area_value(raw)[0] != _MODE_DISARM.label:
                         await self._not_confirmed(project, group["name"], mode, _MODE_DISARM, raw)
-                    await self._check_pin(vimarconnection, code, group["name"])
+                    await self._check_pin(
+                        vimarconnection, code, f"area {self._area_index} ({group['name']})"
+                    )
 
                 # Send the target command.
                 _LOGGER.info(
@@ -747,44 +925,7 @@ class VimarAlarmControlPanel(
                 self._end_transition()
 
             # Success: clear any stale failure notification for this area.
-            persistent_notification.async_dismiss(self.hass, f"vimar_sai2_{self._group_id}")
-
-    async def _check_pin(self, vimarconnection: VimarLink, code: str, area_name: str) -> None:
-        """Check the PIN right before a command, or fail.
-
-        Every command gets its own check: a successful check seems to
-        authorise the command that follows it, so a check reused for another
-        command left that command acknowledged and never carried out (see
-        _Sai2PinCache). Only a wrong PIN found earlier in the same call is
-        reused, to fail at once without another attempt on the control unit.
-        """
-        started = time.monotonic()
-        context_id = self._context.id if self._context else None
-        auth = self._pin_cache.get(context_id, code)
-        rejected_earlier = auth is not None
-        if auth is None:
-            auth = await self.hass.async_add_executor_job(
-                vimarconnection.authenticate_sai2_pin, code
-            )
-            self._pin_cache.put(context_id, code, auth)
-        _LOGGER.debug(
-            "SAI2: area %d (%s) authenticate -> %s in %.2fs%s",
-            self._area_index,
-            area_name,
-            auth,
-            time.monotonic() - started,
-            " (rejected earlier in this call)" if rejected_earlier else "",
-        )
-        if auth is None:
-            await self._fail("sai2_no_response")
-        if auth == _SAI2_WRONG_PIN:
-            # Definitive rejection: the centrale really refused this PIN.
-            await self._fail("sai2_wrong_pin", validation=True)
-        if auth != _SAI2_OK:
-            # Not OK and not the wrong-PIN code: the SAI2 service/session
-            # was transiently unavailable (vimarlink already retried once
-            # after a re-login). Don't blame the PIN — ask to retry.
-            await self._fail("sai2_auth_unavailable", placeholders={"code": auth})
+            persistent_notification.async_dismiss(self.hass, self._notification_id)
 
     async def _wait_for_mode(
         self,
@@ -914,7 +1055,7 @@ class VimarAlarmControlPanel(
         project.sai2_optimistic_until.pop(self._group_id, None)
         self._state_unknown = False
         self._pending_mode = None
-        self.async_write_ha_state()
+        self._write_state()
 
     def _show_unknown_state(self, project: VimarProject) -> None:
         """No real value to show: report unknown, never the requested mode."""
@@ -923,56 +1064,345 @@ class VimarAlarmControlPanel(
         project.sai2_optimistic_until.pop(self._group_id, None)
         self._state_unknown = True
         self._pending_mode = None
-        self.async_write_ha_state()
+        self._write_state()
 
-    async def _fail_command(self, result_code: str | None) -> NoReturn:
-        """Notify + raise for a server-rejected command (PIN already validated).
 
-        Covers transport-level failures only: no response, or a result code
-        other than DPCM-0000. A wrong PIN is handled earlier by the
-        authenticate_sai2_pin() pre-check.
-        """
-        if result_code is None:
-            await self._fail("sai2_no_response")
-        await self._fail("sai2_command_rejected", placeholders={"code": result_code})
+class VimarAllAreasAlarmControlPanel(_Sai2Panel):
+    """Every SAI2 area as one panel, commanded with ONE request.
 
-    async def _fail(
+    The panels of the single areas run one after the other, each waiting for
+    its own confirmation: with three areas about 12 s, during which a siren
+    set off by the last one keeps sounding. The control unit takes the areas
+    of a command as a bitmask (see VimarLink.set_sai2_areas_status), so here
+    it is one PIN check, one command and one confirmation for all of them.
+
+    The rules are those of a single area (see VimarAlarmControlPanel): a PIN
+    check right before every command, nothing reported as done before the
+    control unit confirms it, no command sent twice. The state of each area
+    stays in its own panel, which this one drives; it only combines them.
+    """
+
+    _attr_translation_key = "all_areas"
+
+    def __init__(
         self,
-        key: str,
-        *,
-        validation: bool = False,
-        placeholders: dict[str, str] | None = None,
-    ) -> NoReturn:
-        """Show a persistent notification and raise the matching error.
+        coordinator: VimarDataUpdateCoordinator,
+        areas: list[VimarAlarmControlPanel],
+        user_pins: dict[str, str],
+        automation_pin: str,
+        pin_cache: _Sai2PinCache,
+        unique_id: str,
+    ) -> None:
+        """Initialize the panel of all the areas."""
+        super().__init__(coordinator)
+        self._areas = areas
+        self._user_pins = user_pins
+        self._automation_pin = automation_pin
+        self._pin_cache = pin_cache
+        self._attr_unique_id = unique_id
+        for area in areas:
+            area.on_state_change = self._area_changed
 
-        The toast from a raised exception is easy to miss, so we also create a
-        persistent notification (localized to the user's language) that stays
-        in the notification panel until dismissed. One stable notification id
-        per area means a new failure replaces the previous one.
+    @property
+    def _panel_name(self) -> str:
+        return str(self.name)
+
+    @property
+    def _notification_id(self) -> str:
+        return f"vimar_sai2_{self._attr_unique_id}"
+
+    @callback
+    def _area_changed(self) -> None:
+        """Follow an area at once instead of at the next poll."""
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Combine the areas again after a poll.
+
+        An area disabled in the entity registry gets no coordinator updates,
+        so its unknown state is cleared from here.
         """
-        message = await self._localized_exception(key, placeholders)
-        persistent_notification.async_create(
-            self.hass,
-            message,
-            title=f"SAI Alarm — {self._attr_name}",
-            notification_id=f"vimar_sai2_{self._group_id}",
+        for area in self._areas:
+            area.leave_unknown_if_read()
+        super()._handle_coordinator_update()
+
+    @property
+    def available(self) -> bool:
+        """Return True if every area is available."""
+        return all(area.available for area in self._areas)
+
+    @property
+    def alarm_state(self) -> AlarmControlPanelState | None:
+        """Combine the areas, never hiding one that is armed or unreadable.
+
+        An alarm in any area wins. Areas in different modes read
+        ARMED_CUSTOM_BYPASS, i.e. partly armed: "disarmed" is only shown when
+        every area is.
+        """
+        states = {area.alarm_state for area in self._areas}
+        for state in (
+            AlarmControlPanelState.TRIGGERED,
+            AlarmControlPanelState.DISARMING,
+            AlarmControlPanelState.ARMING,
+        ):
+            if state in states:
+                return state
+        if None in states:
+            return None
+        if len(states) == 1:
+            return states.pop()
+        return AlarmControlPanelState.ARMED_CUSTOM_BYPASS
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the state of each area."""
+        return {"areas": {area.area_name: area.alarm_state for area in self._areas}}
+
+    async def _send_sai2_command(self, mode: _Sai2Mode, code: str | None) -> None:
+        """Send `mode` to all the areas at once; see the class docstring.
+
+        Raises the same errors as the panel of a single area.
+        """
+        code = await self._require_code(code)
+        project = self.coordinator.vimarproject
+        vimarconnection = self.coordinator.vimarconnection
+        if (
+            project is None
+            or vimarconnection is None
+            or any(area.group_id not in (project.sai2_groups or {}) for area in self._areas)
+        ):
+            await self._fail("sai2_not_available")
+
+        async with contextlib.AsyncExitStack() as stack:
+            # Always in the same order, and a single area only ever takes its
+            # own lock: two commands cannot block each other.
+            for area in self._areas:
+                await stack.enter_async_context(area._command_lock)
+            await self._send_locked(project, vimarconnection, mode, code)
+
+        persistent_notification.async_dismiss(self.hass, self._notification_id)
+        for area in self._areas:
+            persistent_notification.async_dismiss(self.hass, area._notification_id)
+
+    async def _send_locked(
+        self, project: VimarProject, vimarconnection: VimarLink, mode: _Sai2Mode, code: str
+    ) -> None:
+        """Check, command and confirm, with every area's lock held."""
+        started = time.monotonic()
+        # Before our own guard: see VimarAlarmControlPanel._send_sai2_command.
+        recent = {area for area in self._areas if area._commanded_recently(project, started)}
+        self._guard(project, self._areas)
+        try:
+            await self._check_pin(vimarconnection, code, "all areas")
+        except Exception:
+            self._release_guard(project)
+            raise
+
+        targets = self._areas
+        to_disarm: list[VimarAlarmControlPanel] = []
+        if mode is not _MODE_DISARM:
+            live = await self._read_live(vimarconnection)
+            targets, to_disarm = self._plan_arm(project, mode, live, recent)
+
+        for area in targets:
+            area._begin_transition(mode)
+        sent: set[VimarAlarmControlPanel] = set()
+        try:
+            if to_disarm:
+                # The areas armed in another mode need a disarm first,
+                # confirmed before the PIN check that precedes the arm.
+                await self._command(vimarconnection, _MODE_DISARM, to_disarm, code, sent)
+                last = await self._wait_for(project, vimarconnection, _MODE_DISARM, to_disarm)
+                await self._require_confirmed(project, _MODE_DISARM, mode, to_disarm, last)
+                await self._check_pin(vimarconnection, code, "all areas")
+            if targets:
+                await self._command(vimarconnection, mode, targets, code, sent)
+                last = await self._wait_for(project, vimarconnection, mode, targets, show=True)
+                await self._require_confirmed(project, mode, mode, targets, last)
+        except Exception:
+            pending = [area for area in sent if area._pending_mode is not None]
+            if pending:
+                # A rejected or failed call may still have been carried out:
+                # only a reading taken now tells the state. An area nothing
+                # was sent to keeps its value (see finally).
+                self._show(project, pending, await self._read_live(vimarconnection))
+            self._release_guard(project)
+            await self.coordinator.async_request_refresh()
+            raise
+        finally:
+            # Also after a cancelled script: no area is left in transition.
+            for area in self._areas:
+                if area._pending_mode is not None and area in sent:
+                    area._show_unknown_state(project)
+                area._end_transition()
+            self._release_guard(project)
+
+    def _plan_arm(
+        self,
+        project: VimarProject,
+        mode: _Sai2Mode,
+        live: dict[str, str],
+        recent: set[VimarAlarmControlPanel],
+    ) -> tuple[list[VimarAlarmControlPanel], list[VimarAlarmControlPanel]]:
+        """Return (areas to arm, areas to disarm before that).
+
+        As for a single area: one that reads `mode` is left alone, unless it
+        was commanded moments ago; one armed in another mode is disarmed
+        first; one without a live reading is judged on the last poll and
+        always gets the command.
+        """
+        targets: list[VimarAlarmControlPanel] = []
+        to_disarm: list[VimarAlarmControlPanel] = []
+        for area in self._areas:
+            raw = live.get(area.group_id)
+            if raw is None:
+                state = area.alarm_state
+                armed_otherwise = state not in (
+                    AlarmControlPanelState.DISARMED,
+                    None,
+                    SAI2_STATE_MAP[mode.label],
+                )
+            else:
+                label = _parse_sai2_area_value(raw)[0]
+                if label == mode.label and area not in recent:
+                    area._show_real_state(project, raw)
+                    continue
+                armed_otherwise = label not in (_MODE_DISARM.label, mode.label)
+            targets.append(area)
+            if armed_otherwise:
+                to_disarm.append(area)
+        return targets, to_disarm
+
+    async def _command(
+        self,
+        vimarconnection: VimarLink,
+        mode: _Sai2Mode,
+        areas: list[VimarAlarmControlPanel],
+        code: str,
+        sent: set[VimarAlarmControlPanel],
+    ) -> None:
+        """Send one command to `areas`, recording them in `sent` beforehand."""
+        indexes = [area.area_index for area in areas]
+        _LOGGER.info("SAI2: sending command %d to areas %s", mode.command, indexes)
+        now = time.monotonic()
+        for area in areas:
+            area._last_command_at = now
+        sent.update(areas)
+        result = await self.hass.async_add_executor_job(
+            vimarconnection.set_sai2_areas_status, mode.command, indexes, code
         )
-        exc = ServiceValidationError if validation else HomeAssistantError
-        raise exc(
-            translation_domain=DOMAIN,
-            translation_key=key,
-            translation_placeholders=placeholders,
+        if result != _SAI2_OK:
+            await self._fail_command(result)
+
+    async def _wait_for(
+        self,
+        project: VimarProject,
+        vimarconnection: VimarLink,
+        mode: _Sai2Mode,
+        areas: list[VimarAlarmControlPanel],
+        *,
+        show: bool = False,
+    ) -> dict[str, str]:
+        """Read `areas` once a second until all read `mode`, or time runs out.
+
+        With `show`, an area's panel leaves the transition as soon as it is
+        confirmed. Returns the last valid reading of each area.
+        """
+        self._guard(project, areas)
+        start = time.monotonic()
+        last: dict[str, str] = {}
+        waiting = list(areas)
+        while waiting and time.monotonic() - start < _CONFIRM_TIMEOUT_SECONDS:
+            await asyncio.sleep(_CONFIRM_POLL_SECONDS)
+            live = await self._read_live(vimarconnection)
+            _LOGGER.debug(
+                "SAI2: all areas confirm raw=%s after %.1fs", live, time.monotonic() - start
+            )
+            for area in list(waiting):
+                raw = live.get(area.group_id)
+                if raw is None:
+                    continue  # no reading, try again
+                last[area.group_id] = raw
+                if _parse_sai2_area_value(raw)[0] == mode.label:
+                    waiting.remove(area)
+                    if show:
+                        area._show_real_state(project, raw)
+        return last
+
+    async def _require_confirmed(
+        self,
+        project: VimarProject,
+        step: _Sai2Mode,
+        mode: _Sai2Mode,
+        areas: list[VimarAlarmControlPanel],
+        last: dict[str, str],
+    ) -> None:
+        """Fail, naming the areas, unless each of `areas` last read `step`.
+
+        As in VimarAlarmControlPanel._not_confirmed, the panels are put back
+        on the real state before the error is raised.
+        """
+        missing = [
+            area
+            for area in areas
+            if (raw := last.get(area.group_id)) is None
+            or _parse_sai2_area_value(raw)[0] != step.label
+        ]
+        if not missing:
+            return
+        names = ", ".join(area.area_name for area in missing)
+        _LOGGER.warning(
+            "SAI2: %s not confirmed %s %.0fs after the command%s "
+            "(last valid values %s) - they may NOT be in that state",
+            names,
+            step.label,
+            _CONFIRM_TIMEOUT_SECONDS,
+            "" if step is mode else f" (intermediate step before {mode.label})",
+            last,
+        )
+        self._show(project, [a for a in areas if a._pending_mode is not None], last)
+        await self._fail(
+            "sai2_disarm_not_confirmed" if mode is _MODE_DISARM else "sai2_arm_not_confirmed",
+            placeholders={"area": names, "seconds": f"{_CONFIRM_TIMEOUT_SECONDS:.0f}"},
         )
 
-    async def _localized_exception(self, key: str, placeholders: dict[str, str] | None) -> str:
-        """Return the translated exception message for the current HA language."""
-        translations = await translation.async_get_translations(
-            self.hass, self.hass.config.language, "exceptions", {DOMAIN}
-        )
-        message = translations.get(f"component.{DOMAIN}.exceptions.{key}.message")
-        if not message:
-            return key
-        if placeholders:
-            with contextlib.suppress(KeyError, IndexError):
-                message = message.format(**placeholders)
-        return message
+    async def _read_live(self, vimarconnection: VimarLink) -> dict[str, str]:
+        """Read every area with one query; only the valid values are returned."""
+        group_ids = [area.group_id for area in self._areas]
+        try:
+            values = await self.hass.async_add_executor_job(
+                vimarconnection.get_sai2_area_raw_values, group_ids
+            )
+        except Exception as err:  # noqa: BLE001 - callers treat it as "no reading"
+            _LOGGER.debug("SAI2: live read of all areas failed: %s", err)
+            return {}
+        return {
+            gid: raw
+            for gid in group_ids
+            if (raw := (values or {}).get(gid)) is not None and is_valid_sai2_bitmask(raw)
+        }
+
+    @staticmethod
+    def _show(
+        project: VimarProject, areas: list[VimarAlarmControlPanel], values: dict[str, str]
+    ) -> None:
+        """Show each area's value, or unknown where there is none."""
+        for area in areas:
+            raw = values.get(area.group_id)
+            if raw is not None:
+                area._show_real_state(project, raw)
+            else:
+                area._show_unknown_state(project)
+
+    @staticmethod
+    def _guard(project: VimarProject, areas: list[VimarAlarmControlPanel]) -> None:
+        """Keep the polls off the values of `areas` for a whole confirmation."""
+        for area in areas:
+            area._extend_guard(project, _CONFIRM_TIMEOUT_SECONDS + _CONFIRM_GUARD_MARGIN_SECONDS)
+
+    def _release_guard(self, project: VimarProject) -> None:
+        """Let the polls update every area again."""
+        for area in self._areas:
+            project.sai2_optimistic_until.pop(area.group_id, None)
