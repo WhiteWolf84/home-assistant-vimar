@@ -10,12 +10,20 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.M.
 
 ---
 
-## [Unreleased]
+## [2026.11.1b1] - 2026-12-25
 
-> What follows `2026.11.1b0`. The beta has been running on the plant since
-> 2026-11-10 (Home Assistant 2026.11.1): entry loaded, 84 entities available
-> out of 84, the 83 entity_ids in common with the 2026-10-08 backup keep their
-> unique_ids, no warning or error from the integration after the restart.
+> **Beta.** Includes everything in `2026.11.1b0`. Adds an **"All areas"**
+> panel for the SAI2 alarm, which arms or disarms every area with one command.
+> No change to the existing entity_ids and unique_ids. Restart Home Assistant
+> fully after installing: the name of the new panel is only loaded at startup.
+>
+> **Not tried on the plant:** the panel itself. The command it sends was, with
+> a script. First try it at a time when nobody depends on the alarm, and check the
+> areas on the control unit afterwards.
+>
+> `2026.11.1b0` has been running on the plant since 2026-11-10 (Home Assistant
+> 2026.11.1): every entity available, entity_ids and unique_ids kept, no
+> warning or error from the integration after the restart.
 
 ### Added
 
