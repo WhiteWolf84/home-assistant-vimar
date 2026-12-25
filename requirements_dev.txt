@@ -7,6 +7,10 @@ pytest==9.0.3
 pytest-asyncio==1.4.0
 pytest-cov==7.1.0
 pytest-homeassistant-custom-component==0.13.371
+# Not pinned by the plugin, which patches habluetooth.util.recover_adapter: gone
+# in 10.0.1, where every integration test failed at setup. This is the version
+# Home Assistant 2026.10.0 pins (package_constraints.txt): move them together.
+habluetooth==7.1.2
 pytest-timeout==2.4.0
 pytest-xdist==3.8.0
 requests-mock==1.12.1
