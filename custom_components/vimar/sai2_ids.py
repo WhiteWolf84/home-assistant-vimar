@@ -42,12 +42,12 @@ _LEGACY_AREA_RE = re.compile(r"^vimar_sai2_(\d+)$")
 _LEGACY_ZONE_RE = re.compile(r"^vimar_sai2_zone_(\d+)$")
 
 
-_SAI2_UNIQUE_ID_RE = re.compile(r"^vimar_(?:.+_)?sai2_(?:area_|zone_)?\d+$")
+_SAI2_UNIQUE_ID_RE = re.compile(r"^vimar_(?:.+_)?sai2_(?:(?:area_|zone_)?\d+|all_areas)$")
 SAI2_DEVICE_IDENTIFIER = (DOMAIN, "sai2_alarm")
 
 
 def is_sai2_unique_id(unique_id: str | None) -> bool:
-    """Return True for the unique_id of a SAI2 area or zone, legacy or stable."""
+    """Return True for the unique_id of a SAI2 entity, legacy or stable."""
     return bool(unique_id) and _SAI2_UNIQUE_ID_RE.match(unique_id) is not None
 
 
@@ -94,6 +94,11 @@ def _stable_unique_ids(
 def sai2_area_unique_ids(prefix: str, groups: dict[str, dict[str, Any]] | None) -> dict[str, str]:
     """Return {group_id: unique_id} for the SAI2 areas."""
     return _stable_unique_ids(prefix, "area", groups, legacy_area_unique_id)
+
+
+def sai2_all_areas_unique_id(prefix: str) -> str:
+    """Return the unique_id of the panel that commands every area at once."""
+    return f"{DOMAIN}_{prefix}_sai2_all_areas" if prefix else f"{DOMAIN}_sai2_all_areas"
 
 
 def sai2_zone_unique_ids(prefix: str, zones: dict[str, dict[str, Any]] | None) -> dict[str, str]:

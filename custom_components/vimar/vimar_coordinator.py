@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import timedelta
 from typing import cast
@@ -23,11 +24,12 @@ from homeassistant.const import (
     CONF_USERNAME,
     CONF_VERIFY_SSL,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -61,7 +63,7 @@ from .sai2_ids import (
 )
 from .vimar_device_customizer import VimarDeviceCustomizer
 from .vimarlink.exceptions import VimarApiError
-from .vimarlink.vimarlink import VimarLink, VimarProject, is_valid_sai2_bitmask
+from .vimarlink.vimarlink import CommandOutcome, VimarLink, VimarProject, is_valid_sai2_bitmask
 
 log = _LOGGER
 
@@ -70,10 +72,32 @@ log = _LOGGER
 # SETVALUE within 8-10 s; 15 s gives comfortable headroom.
 _WRITE_GUARD_SECONDS = 15.0
 
+#: One SETVALUE of a batch: (status_id, value, optionals).
+DeviceWrite = tuple[str, str, str]
+#: What became of each write of a batch, in the order they were queued.
+WriteResults = list[tuple[DeviceWrite, CommandOutcome]]
+
 # Sentinel stored in _device_state_hashes by invalidate_device_hash(). It can
 # never collide with a real value: _hash_device_state() returns an md5
 # hexdigest, which is always 32 characters.
 _HASH_INVALIDATED = ""
+
+# How many polls in a row may fail before the update is reported as failed -
+# which is what turns every entity unavailable. The third one does it: one
+# hiccup (a read timeout, an expired session whose login is slow) must not
+# blank the whole installation, and a web server that is really gone must not
+# go on being shown with the values of its last good poll.
+# It is a number of polls, not of seconds: a poll that fails on a timeout
+# takes as long as that timeout before the next one is even scheduled.
+_FAILED_POLLS_BEFORE_UNAVAILABLE = 3
+
+# ...which is why there is a limit in seconds as well. Three polls that each
+# wait for a login to time out take about two minutes, and for all that time
+# the SAI2 areas would show the last state read, to an alarm panel and to the
+# automations that rely on it. Values older than this are not shown, however
+# few polls have failed - or even finished: the limit is a timer started by
+# every good poll, so it also ends the wait for a poll that is still hanging.
+_MAX_DATA_AGE_SECONDS = 45.0
 
 # A failed SAI2 query keeps the area values already read, but not for ever:
 # with no valid reading of an area for this long, its state is unknown.
@@ -102,6 +126,11 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
     _last_devices_hash = ""
     _consecutive_auth_failures = 0
     _reauth_triggered = False
+    # See __init__ and _async_update_data_locked.
+    _failed_polls = 0
+    last_poll_ok = True
+    _last_good_poll: float | None = None
+    _data_age_unsub: CALLBACK_TYPE | None = None
 
     # --- slim-poll state (class-level defaults, overridden as instance attrs in __init__) ---
     _slim_poll_active: bool = False
@@ -153,6 +182,15 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
         self._update_lock = asyncio.Lock()
         # Set by async_force_refresh() to make the next cycle a full discovery.
         self._force_full_discovery = False
+        # Polls failed in a row (see _FAILED_POLLS_BEFORE_UNAVAILABLE), and
+        # whether the LAST one got through: what the Connection sensor shows,
+        # from the first failure on.
+        self._failed_polls = 0
+        self.last_poll_ok = True
+        # When the last poll got through (monotonic), and the timer that
+        # fails the update once that is _MAX_DATA_AGE_SECONDS ago.
+        self._last_good_poll = None
+        self._data_age_unsub = None
 
         # FIX: single global FIFO for all device writes (SETVALUE). Every
         # change_state() from every entity enqueues its batch here and one
@@ -163,7 +201,9 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
         # change_state spawned its own executor job; with several pool threads
         # the SETVALUE requests reached the gateway out of order, corrupting
         # thermostat setpoints (cached value committing after the explicit one).
-        self._write_queue: asyncio.Queue[list[tuple[str, str, str]]] = asyncio.Queue()
+        self._write_queue: asyncio.Queue[
+            tuple[list[DeviceWrite], Callable[[WriteResults], None] | None]
+        ] = asyncio.Queue()
         self._write_worker_task: asyncio.Task | None = None
 
         # Write-guard: maps status_id → expiry timestamp (monotonic).
@@ -234,7 +274,11 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
 
     # --- serialized device writes ---------------------------------------
 
-    def enqueue_device_writes(self, writes: list[tuple[str, str, str]]) -> None:
+    def enqueue_device_writes(
+        self,
+        writes: list[DeviceWrite],
+        on_results: Callable[[WriteResults], None] | None = None,
+    ) -> None:
         """Queue a batch of SETVALUE writes for serialized, ordered execution.
 
         Called (in the event loop thread) by VimarEntity.change_state(). The
@@ -246,6 +290,10 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
         Each status_id in the batch is registered in _pending_write_guards so
         that _apply_slim_results() skips overwriting the optimistic value until
         the hardware has had time to process the write (see _WRITE_GUARD_SECONDS).
+
+        `on_results` is called in the event loop once the batch has been sent,
+        with what the web server answered to each write: it is how the entity
+        that showed a value optimistically learns the write was refused.
         """
         self._ensure_write_worker()
         expiry = time.monotonic() + _WRITE_GUARD_SECONDS
@@ -254,7 +302,15 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
             # str-ified status_id, so storing a non-str key (if status_id ever
             # became an int) would silently never match.
             self._pending_write_guards[str(status_id)] = expiry
-        self._write_queue.put_nowait(writes)
+        self._write_queue.put_nowait((writes, on_results))
+
+    def release_write_guard(self, status_id: str) -> None:
+        """Let the next poll overwrite this status again.
+
+        For a write that was refused: there is no optimistic value left to
+        protect, and what the web server holds is the truth.
+        """
+        self._pending_write_guards.pop(str(status_id), None)
 
     def _ensure_write_worker(self) -> None:
         """Start the write worker lazily on first use / after cancellation."""
@@ -264,24 +320,36 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
     async def _write_worker(self) -> None:
         """Drain the write queue, executing one batch at a time, in order."""
         while True:
-            writes = await self._write_queue.get()
+            writes, on_results = await self._write_queue.get()
             try:
+                results: WriteResults = []
                 if self.vimarconnection is not None:
-                    await self.hass.async_add_executor_job(self._execute_device_writes, writes)
+                    results = await self.hass.async_add_executor_job(
+                        self._execute_device_writes, writes
+                    )
+                if on_results is not None and results:
+                    on_results(results)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Vimar: error while writing device states")
             finally:
                 self._write_queue.task_done()
 
-    def _execute_device_writes(self, writes: list[tuple[str, str, str]]) -> None:
+    def _execute_device_writes(self, writes: list[DeviceWrite]) -> WriteResults:
         """Send a batch of SETVALUE requests sequentially on one thread.
 
         Runs in an executor thread. Order matters for thermostats: the
         activating mode (funzionamento) must be sent before the setpoint so the
         setpoint wins within a batch.
+
+        Returns the outcome of each write. They used to be thrown away, so a
+        write the web server refused was indistinguishable from one it took.
         """
-        for status_id, value, optionals in writes:
-            self.vimarconnection.set_device_status(status_id, value, optionals)
+        results: WriteResults = []
+        for write in writes:
+            status_id, value, optionals = write
+            outcome = self.vimarconnection.set_device_status(status_id, value, optionals)
+            results.append((write, outcome))
+        return results
 
     async def async_shutdown_write_worker(self) -> None:
         """Cancel the write worker and pending refresh tasks (on unload/reload)."""
@@ -295,6 +363,7 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._refresh_tasks.clear()
+        self._cancel_data_age_limit()
         self._periodic_refresh_task = None
 
     async def async_close_connection(self) -> None:
@@ -367,7 +436,115 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
             return await self._async_update_data_locked()
 
     async def _async_update_data_locked(self):
-        """Run one update cycle. Callers must hold _update_lock."""
+        """Run one update cycle and decide what a failure of it means.
+
+        Callers must hold _update_lock.
+
+        Every way a poll can fail counts the same - no answer to the slim
+        poll, a timeout, a login that does not go through, an error of ours -
+        and none of them fails the update by itself: the previous values are
+        kept until _FAILED_POLLS_BEFORE_UNAVAILABLE polls in a row have
+        failed, or until the last good poll is _MAX_DATA_AGE_SECONDS old,
+        whichever comes first. Only then is UpdateFailed raised and the
+        entities go unavailable. Before, an exception failed the update at once, while a
+        slim poll without an answer never did, however long it lasted.
+
+        Kept values are the last ones READ: nothing is made up to fill the
+        gap, and that goes for the SAI2 areas as for everything else.
+
+        Not softened: the first update of an entry (there is nothing to keep,
+        and the setup has to be retried) and a rejected login, which is not an
+        interruption but a credential to fix.
+        """
+        try:
+            data = await self._async_poll_once()
+        except ConfigEntryAuthFailed:
+            self.last_poll_ok = False
+            raise
+        except UpdateFailed as err:
+            self.last_poll_ok = False
+            self._failed_polls += 1
+            if self._last_good_poll is None:
+                # No good poll on record to measure from: from here, then.
+                self._last_good_poll = time.monotonic()
+            if not self._can_keep_previous_data():
+                if self._failed_polls >= _FAILED_POLLS_BEFORE_UNAVAILABLE:
+                    _LOGGER.warning(
+                        "Vimar: %d polls in a row failed (%s): entities are unavailable "
+                        "until the web server answers again",
+                        self._failed_polls,
+                        err,
+                    )
+                elif self._data_too_old():
+                    _LOGGER.warning(
+                        "Vimar: poll failed (%s) and the last good one is more than %d s "
+                        "old: entities are unavailable until the web server answers again",
+                        err,
+                        _MAX_DATA_AGE_SECONDS,
+                    )
+                raise
+            _LOGGER.info(
+                "Vimar: poll failed (%d of %d before the entities go unavailable), "
+                "previous values kept: %s",
+                self._failed_polls,
+                _FAILED_POLLS_BEFORE_UNAVAILABLE,
+                err,
+            )
+            return self.vimarproject.devices
+
+        self._failed_polls = 0
+        self.last_poll_ok = True
+        self._last_good_poll = time.monotonic()
+        self._start_data_age_limit()
+        return data
+
+    def _data_too_old(self) -> bool:
+        """True when the last good poll is more than _MAX_DATA_AGE_SECONDS ago."""
+        return (
+            self._last_good_poll is not None
+            and time.monotonic() - self._last_good_poll > _MAX_DATA_AGE_SECONDS
+        )
+
+    def _start_data_age_limit(self) -> None:
+        """(Re)start the timer that fails the update when no good poll follows.
+
+        Checking the age when a poll fails is not enough: a poll stuck in a
+        login only fails when that login times out, and the next one is not
+        even started before. The timer ends the wait at the limit itself.
+        """
+        self._cancel_data_age_limit()
+        self._data_age_unsub = async_call_later(
+            self.hass, _MAX_DATA_AGE_SECONDS, self._async_data_age_limit_reached
+        )
+
+    def _cancel_data_age_limit(self) -> None:
+        if self._data_age_unsub is not None:
+            self._data_age_unsub()
+            self._data_age_unsub = None
+
+    @callback
+    def _async_data_age_limit_reached(self, _now: object = None) -> None:
+        """No good poll for _MAX_DATA_AGE_SECONDS: stop showing the old values."""
+        self._data_age_unsub = None
+        self.async_set_update_error(
+            UpdateFailed(
+                f"No successful poll for {_MAX_DATA_AGE_SECONDS:.0f} s "
+                f"({self._failed_polls} failed, one may still be waiting)"
+            )
+        )
+
+    def _can_keep_previous_data(self) -> bool:
+        """True while a failed poll may still be answered with the last values."""
+        return (
+            self._failed_polls < _FAILED_POLLS_BEFORE_UNAVAILABLE
+            and not self._data_too_old()
+            and self._first_update_data_executed
+            and self._platforms_registered
+            and bool(self.vimarproject.devices)
+        )
+
+    async def _async_poll_once(self):
+        """Fetch the data once; raises UpdateFailed / ConfigEntryAuthFailed."""
         _LOGGER.debug("Updating coordinator..")
 
         # FIX #23b: svuota il set a inizio ciclo cosi' ogni poll parte pulito.
@@ -442,10 +619,11 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
                     )
 
                     if slim_results is None:
-                        _LOGGER.debug(
-                            "Vimar: slim poll returned None (transient), keeping previous state"
-                        )
-                        return self.vimarproject.devices
+                        # Counted like any other failed poll by the caller. It
+                        # used to be returned as a successful update, so a web
+                        # server that kept failing fast - connection refused,
+                        # with the session id still cached - was never noticed.
+                        raise UpdateFailed("No answer to the slim poll")
 
                     self._apply_slim_results(self.vimarproject.devices, slim_results)
                     # Update SAI2 zone/group children from slim poll results
@@ -500,6 +678,9 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
 
         except ConfigEntryAuthFailed:
             self._handle_auth_failure()
+            raise
+        except UpdateFailed:
+            # Raised on purpose a few lines up: not an unexpected error.
             raise
         except TimeoutError:
             _LOGGER.warning("Timeout communicating with Vimar web server")
@@ -977,6 +1158,10 @@ class VimarDataUpdateCoordinator(DataUpdateCoordinator):
         self._last_device_count = -1
         self._consecutive_auth_failures = 0
         self._reauth_triggered = False
+        self._failed_polls = 0
+        self.last_poll_ok = True
+        self._last_good_poll = None
+        self._cancel_data_age_limit()
         self._device_state_hashes = {}
         self._pending_write_guards = {}
         self.devices_for_platform = {}

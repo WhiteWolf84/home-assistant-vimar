@@ -10,7 +10,130 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.M.
 
 ---
 
-## [Unreleased]
+## [2026.11.1] - 2026-12-31
+
+> Stable release. It contains everything from the `2026.11.1b0` and
+> `2026.11.1b1` pre-releases; their entries are kept below with the details.
+> No change to the existing entity_ids and unique_ids, and Home Assistant
+> 2026.8 and later keep working (`hacs.json` still requires 2026.8.0).
+> Restart Home Assistant fully after installing.
+>
+> **Not tried on the plant:** how long a sounding siren takes to stop with the
+> "All areas" panel, and the paths listed under `2026.11.1b1` as covered by
+> tests only.
+>
+> **Known and not fixed:** choosing a colour for an RGB light
+> (`CH_Dimmer_RGB`) sends nothing.
+
+### Added
+
+- **SAI2 alarm: an "All areas" panel** that arms or disarms every area with one command. It exists only with two or more areas. Arming and disarming from the panel were tried on the plant on 2026-12-25.
+  - The PIN must be enabled on every area, including the PIN used by automations.
+  - An action that targets the "SAI Alarm" device, or every alarm panel, now includes this panel too: target the new panel alone instead.
+  - If the panel is missing after the update, look for it among the disabled entities: Home Assistant adds it disabled when "Enable newly added entities" is off in the system options of the integration.
+
+### Fixed
+
+- **Covers (time-based position):** a command sent while the cover is already moving the same way is no longer ignored, and `set_cover_position` 0 or 100 always runs to the end stop. The tracking follows a command that was refused or accepted only at the second attempt.
+- **Commands:** none is sent without a session any more. One refused for an expired session is sent once more after a new login (never for the alarm); if that fails too, a warning says so and the entity goes back to its previous value.
+- **Web server that stops answering:** a single failed poll keeps the last values; after three in a row, or 45 seconds, the entities become unavailable.
+- **SQL answers:** a refused request is reported with its code, one malformed row no longer discards the others, and the session id is no longer written to the log.
+- **Discovery:** devices placed in a room keep the range of their statuses, and the pages have a defined order.
+
+### Changed
+
+- **The "Connection" sensor** goes off at the first failed poll and no longer when a session is renewed. Renaming its entity_id no longer removes and re-adds it on Home Assistant 2026.11.
+- **`vimarlink` as a library:** `VimarLink.set_device_status()` returns a `CommandOutcome`; read `.accepted` or `.rejected`.
+
+---
+
+## [2026.11.1b1] - 2026-12-25
+
+> **Beta.** Includes everything in `2026.11.1b0`. Adds an **"All areas"**
+> panel for the SAI2 alarm, which arms or disarms every area with one command.
+> No change to the existing entity_ids and unique_ids. Restart Home Assistant
+> fully after installing: the name of the new panel is only loaded at startup.
+>
+> **Not tried on the plant:** the panel itself. The command it sends was, with
+> a script. First try it at a time when nobody depends on the alarm, and check the
+> areas on the control unit afterwards.
+>
+> `2026.11.1b0` has been running on the plant since 2026-11-10 (Home Assistant
+> 2026.11.1): every entity available, entity_ids and unique_ids kept, no
+> warning or error from the integration after the restart.
+
+### Added
+
+- **SAI2 alarm: an "All areas" panel that commands every area with one request.** The panels of the single areas run one after the other, each waiting for its own confirmation: about 12 s for three areas, during which a siren set off by the last one keeps sounding. The new panel makes one PIN check, sends one command for all the areas and confirms them together. Tried on the plant on 2026-12-25 with a script, not yet with this panel: three areas, then four, armed (INT) and disarmed with one command each time, every area confirmed at the same reading, 2.6-5.2 s after the command. With the PIN check it took 3.5-4.3 s to disarm and 4.3-8.2 s to arm. How long a sounding siren takes to stop was not measured.
+  - It exists only with two or more areas and is a new entity: the entity_ids and unique_ids of the existing ones do not change, and neither does the way the single panels work.
+  - The rules are the same as for a single area: a PIN check right before every command, nothing reported as done until the control unit confirms it, no command sent twice. If an area does not confirm within 20 s, the error names it and the others show their real state.
+  - Arming leaves alone the areas already in the requested mode. Switching between armed modes takes two commands (the intermediate disarm, then the arm), each confirmed: at most about 40 s instead of 20 s.
+  - It reads `disarmed` only when every area is. An alarm in any area reads `triggered`; an unreadable area makes it `unknown`; areas in different modes read `armed_custom_bypass`. The `areas` attribute has the state of each one.
+  - **The PIN must be enabled on every area**, including the automation PIN: the control unit silently ignores the command on the others, and the action fails as not confirmed.
+  - **An action that targets the "SAI Alarm" device, or every alarm panel, now includes this panel too** and so commands the areas twice. Target the new panel alone instead.
+
+### Verified on the plant (2026-11-10, beta `2026.11.1b0`)
+
+- **Covers, a new target while moving.** "30% then 70%" from closed: retargeted at 7%, STOP at 70%, 25.3 s after the start. "30% then 100%": retargeted at 6%, ran to the end stop with no STOP. Both confirmed by eye.
+- **Covers, end stops.** Full closings from 70% and from 100%, and `set_cover_position` 100 at rest at 99% and 0 at rest at 1%: the up or down command alone, then `Reached end-stop …, mechanical stop (no STOP command)`. `set_cover_position` 99 at rest at 100% is ignored, as intended (1% is less than the 1.4% relay coast).
+- **SQL answers.** `DBMG-000` is the `Response:` line and `DPCM-0000` the result code of a SELECT that went through; no `unexpected result code` or `unexpected first line` warning after a restart.
+- **`status_range` on devices placed in a room.** Present on 13 sensors with a room out of 13, and on 24 without a room out of 24.
+- **"Connection" sensor, renaming the entity_id.** Renamed and renamed back: same registry id and unique_id, the state moves to the new entity_id at once, the entity is not removed and nothing is logged.
+
+### Not tried on the plant
+
+Covered by tests only.
+
+- **A second page of the discovery:** the plant fits in one page of 300 rows.
+- **A write refused for an expired session (`LGMG-*`),** and everything that follows it: the single resend, the entity going back to its value, the cover tracking after a refused command.
+- **The "Connection" sensor going off at the first failed poll,** and the entities becoming unavailable at the third one or after 45 seconds: it takes a web server that stops answering.
+
+### Changed
+
+- **SQL answers: `DPCM-0000` and `DBMG-000` are now read on a plant, not inferred.** They are the result code and the `Response:` line of a SELECT that went through (2026-11-10, with the beta). The code that reads the answers is unchanged: an answer that carries other values but readable rows is still used and reported once, since one plant is one firmware. The debug line `SQL answer without rows, as received` stays.
+- **Covers: the log lines of the recovery after a restart are in English** (`recovery completed at the end stop 100%`, `recovery skipped, a movement is already under way`, …). They were written in Italian; the recovery itself is unchanged.
+- **Covers: the debug line for an ignored `set_cover_position` is in English.** `set_position 99% ignored (delta 1% <= relay coast 1.4%, cannot be positioned)` was written in Italian. Nothing else changes.
+
+### Known limits
+
+- **A SELECT that fails cannot be told from one that finds nothing - a limit of the web server.** Read on the plant on 2026-11-10: `SELECT ID FROM` a table that does not exist and a valid SELECT that matches no row get the same answer, byte for byte (`<result>DPCM-0000</result>`, payload `Response: DBMG-000` / `NextRows: 0`). So `vimar.exec_vimar_sql` returns an empty list in both cases and logs nothing, and nothing on this side can change that: the web server does not say. A request it refuses outright is a different case and is reported (`DBMG-308`, see `2026.11.1b0`).
+
+---
+
+## [2026.11.1b0] - 2026-11-10
+
+> **Beta.** Includes everything in `2026.11.0`. Corrections from a review of
+> the integration against a plant (covers, SQL answers, discovery, command
+> sessions, failed polls). No change to entity_ids or unique_ids, and Home
+> Assistant 2026.8–2026.11 keep working (`hacs.json` still requires 2026.8.0).
+>
+> **Not tried on the plant,** covered by tests only: reading a second page of
+> the discovery (the plant fits in one), and everything that follows a write
+> refused for an expired session (`LGMG-*` was never seen on a write there).
+>
+> **Known and not fixed - RGB lights:** choosing a colour for a `CH_Dimmer_RGB`
+> light sends nothing (the light reads `hs_color`, Home Assistant passes
+> `rgb_color`). Read from the code: the plant this fork is developed on has no
+> lights, so neither the defect nor a fix can be tried on hardware by us.
+
+### Fixed
+
+- **Covers (time-based position): a command sent while the cover is already moving the same way is no longer ignored.** A second `set_cover_position` now replaces the target, and `open_cover` / `close_cover` during a partial move run to the end stop. Before, the cover kept its first target: on the plant (2026-11-10) "30% then 70%" stopped at 30%, and "30% then open" was stopped at 30% by the integration's own STOP. The movement under way keeps being measured from the command that started it. A new intermediate target the cover has already reached (within the relay-coast tolerance) stops it where it is; a cover at rest still gets no command for such a target. Nothing changes at the end stops: at 0% and 100% no STOP is ever sent.
+- **Covers (time-based position): `set_cover_position` 0 or 100 always runs to the end stop.** The position is an estimate, so "99%" may be a cover that is not fully open. A request for 0% or 100% used to be ignored when the estimate was already there or within the relay-coast tolerance; it now sends the up or down command alone, like `open_cover` and `close_cover`: no STOP, the limit switch stops the motor and the estimate is back on a known position. Intermediate targets within the tolerance are still ignored on a cover at rest.
+- **SQL answers: a refused request is recognised by its result code, and named.** The `<result>` of an answer is now read before its payload. A request the web server refuses - on the plant, 2026-10-05: `<result>DBMG-308</result>` with the payload `Unknown-Payload` - is reported with one warning that gives the code, instead of a "Transient SQL parse error" followed by a dump of the whole request. That dump included the session id, a credential: it is no longer logged, and no diagnostic carries the SQL statement any more (excerpts are cut at 300 characters).
+- **SQL answers: one malformed row no longer discards the whole answer.** A row with more values than columns (a name containing `','`) is left out, with a warning, and the other rows are used; before, every row of that query was lost.
+- **Devices placed in a room keep the range of their statuses.** The query that attaches the rooms re-read every status without its range, and the result replaced what the discovery had just read: on the plant (2026-11-10) none of the 13 sensors with a room had `status_range`, all 24 without a room did. The range is what tells a 0/1 flag from a measurement. The room query now returns one row per device (22 rows instead of 120 on that plant) and sets the rooms only.
+- **Discovery pages have a defined order.** Both paged queries now carry an `ORDER BY`, so two pages cannot repeat or skip a row. Checked on the plant: both accepted by the web server, same rows as before. **Not tried:** that plant fits in a single page of 300 rows, so reading a second page was not exercised.
+- **Commands are no longer sent without a session, and a refused write is no longer silent.** After the web server dropped a session, a command issued before the next poll went out with the session id `None` and was refused; and a write refused for an expired session (`LGMG-*`) looked like an accepted one - Home Assistant showed the new value for 15 seconds, then went back with nothing in the log. Now every command logs in first when there is no session. A SETVALUE or GETVALUE refused for an expired session is sent **once** more after a new login; if that fails too, a warning says so and the entity goes back to the value it had before, at once. The commands to the SAI2 control unit are **never** sent a second time. A write that gets no answer at all is left as it is - it may have been carried out - and the next poll tells. **Not seen on the plant:** none of the ten writes measured there (2026-11-10, 19-329 ms) was ever refused, so this path is covered by tests only.
+- **Covers (time-based position): the tracking follows what the web server actually did with the command.** If the command that starts a movement is accepted only at the second attempt, the position is measured from that attempt; if it is refused, the tracking is dropped and the position stays where it was; if a STOP is refused, the cover is taken to be at the end stop it is running to. Same caveat: covered by tests, not seen on the plant.
+- **SQL statements and SAI2 PINs are escaped.** A statement with `<`, `>` or `&` (e.g. `WHERE ID < 100` through `vimar.exec_vimar_sql`) broke the request. The queries the integration itself sends contain none of them and are unchanged, byte for byte. A SAI2 code that is not made of digits only is refused as a wrong PIN without contacting the control unit.
+- **A web server that stops answering is noticed, and a single missed poll no longer blanks everything.** A poll that fails - no answer, a timeout, a login that does not go through - now keeps the last values read; the **third** failed poll in a row marks the update as failed and the entities become unavailable, until the first poll that succeeds. Before, the two cases behaved in opposite ways: a poll that got no answer was reported as successful however long that lasted (so a web server refusing connections went unnoticed), while one that raised an error made every entity unavailable at once. There is a limit in seconds too: three polls that each wait for a login to time out take about two minutes, so the entities also become unavailable when the last successful poll is **45 seconds** old, whichever comes first - also while a poll is still waiting for an answer. The first update after a start or reload and a rejected login (wrong credentials) still fail immediately. The SAI2 areas follow the same rule: last value actually read, never an assumed one, then unavailable with everything else.
+
+### Changed
+
+- **The "Connection" sensor reports whether the web server answered the last poll**, and changes with that poll: it goes off at the first failed one, two polls before the entities become unavailable. It used to report whether a session id was cached, checked every 30 seconds - so it stayed on through an outage that did not drop the session, and went off for 30 seconds each time a session was renewed. Those 30-second `off` periods will no longer appear in its history.
+- **For users of `vimarlink` as a library: `VimarLink.set_device_status()` returns the outcome of the write.** It now returns a `CommandOutcome` (`code`, `resent`, `accepted`, `rejected`) instead of the answer's payload run through the SQL parser - which for a SETVALUE was never a usable value. Code that used the return value must read `.accepted` or `.rejected` instead: the object itself is always truthy. The integration and `examples/example.py` are not affected.
+- **Diagnostics for SQL answers of an unknown shape.** The result code and the `Response:` line of a successful SELECT have never been captured on a plant (`DPCM-0000` and `DBMG-000` are inferred from the code's history and from the upstream documentation). An answer that carries other values but readable rows is therefore still used, and reported once per value with a warning quoting what was received; it fails only when its payload cannot be read either. At debug level, an answer without rows is logged as received.
 
 ---
 

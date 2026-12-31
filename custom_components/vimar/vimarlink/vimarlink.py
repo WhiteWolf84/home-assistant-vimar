@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from collections.abc import Callable
+from typing import NamedTuple
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 
 from .connection import VimarConnection
 from .device_queries import (
@@ -45,7 +48,12 @@ from .device_types import (
     KNX_WINDSPEED_OBJECT_TYPES,
 )
 from .exceptions import VimarApiError
-from .sql_parser import parse_sql_payload
+from .sql_parser import (
+    LOG_EXCERPT,
+    parse_sql_payload,
+    read_sql_payload,
+    report_response_line,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +91,68 @@ def is_valid_sai2_bitmask(value: str | None) -> bool:
 
 MAX_ROWS_PER_REQUEST = 300
 
+# <result> of a SQL answer that went through. Confirmed on the plant on
+# 2026-11-10: a restart and the polls that followed logged no "unexpected
+# result code". Before that it was inferred - commit de2967d (2026-06-10)
+# shows that successful answers do not carry a DBMG-* code there. One plant
+# and one firmware, so _request_vimar_sql still tolerates another code when
+# the rows are readable.
+#
+# It is also the <result> of a SELECT on a table that does not exist: the web
+# server answers that exactly like a SELECT that matches nothing (see
+# sql_parser), so a failed SELECT cannot be told from an empty one.
+SQL_RESULT_OK = "DPCM-0000"
+
+
+# <result> of a command (SETVALUE, GETVALUE, the SAI2 services) the web server
+# accepted. Unlike SQL_RESULT_OK this one is captured: every write measured on
+# the plant on 2026-11-10 logged "-> result=DPCM-0000".
+COMMAND_RESULT_OK = "DPCM-0000"
+# Prefix of the codes that mean "no valid session" (LGMG-3019 on the plant).
+SESSION_EXPIRED_PREFIX = "LGMG"
+
+
+def xml_text(value: object) -> str:
+    """Return `value` as the text of an XML element.
+
+    The envelopes are built by formatting strings, so anything put into one
+    without this can end its own element and start others. That matters most
+    for the SAI2 PIN, which reaches VimarLink from a service call's `code`.
+    """
+    return escape(str(value))
+
+
+class CommandOutcome(NamedTuple):
+    """How a command sent to the web server went.
+
+    `code` is the <result> of the last answer received, or None when there
+    was none to read: no answer at all, or no session to send the command with.
+    """
+
+    code: str | None
+    #: True when the command was sent a second time, after a new login.
+    resent: bool = False
+    #: time.monotonic() right before the request this outcome is about.
+    sent_at: float | None = None
+    #: True when no request left at all (the login before it failed).
+    not_sent: bool = False
+
+    @property
+    def accepted(self) -> bool:
+        """The web server accepted the command."""
+        return self.code == COMMAND_RESULT_OK
+
+    @property
+    def rejected(self) -> bool:
+        """The command is known NOT to have been carried out.
+
+        Refused for lack of a session, or never sent. A command that got no
+        answer is neither accepted nor rejected: it may have been executed.
+        """
+        return self.not_sent or (
+            self.code is not None and self.code.startswith(SESSION_EXPIRED_PREFIX)
+        )
+
 
 class VimarLink:
     """Link to communicate with the Vimar webserver."""
@@ -116,6 +186,8 @@ class VimarLink:
 
         self._room_ids = None
         self._rooms = None
+        # Unexpected SQL <result> codes already reported (see _request_vimar_sql).
+        self._reported_sql_results: set[str | None] = set()
 
     @property
     def _session_id(self):
@@ -166,70 +238,155 @@ class VimarLink:
         return (
             '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
             '<soapenv:Body><service-runonelement xmlns="urn:xmethods-dpadws">'
-            f"<payload>{payload}</payload>"
+            f"<payload>{xml_text(payload)}</payload>"
             "<hashcode>NO-HASHCODE</hashcode>"
-            f"<optionals>{optionals}</optionals>"
+            f"<optionals>{xml_text(optionals)}</optionals>"
             "<callsource>WEB-DOMUSPAD_SOAP</callsource>"
             f"<sessionid>{self._session_id}</sessionid><waittime>10</waittime>"
-            f"<idobject>{object_id}</idobject>"
+            f"<idobject>{xml_text(object_id)}</idobject>"
             f"<operation>{operation}</operation>"
             "</service-runonelement></soapenv:Body></soapenv:Envelope>"
         )
 
-    def set_device_status(self, object_id, status, optionals="NO-OPTIONALS"):
-        """Set status for one device."""
+    def _ensure_session(self) -> bool:
+        """Log in if there is no session; False if that did not work.
+
+        Only the SQL path used to do this. After an LGMG-* answer dropped the
+        session, a command issued before the next poll was sent with the
+        literal session id "None" and refused.
+        """
+        if self.is_logged():
+            return True
+        try:
+            return bool(self.check_login())
+        except VimarApiError as err:
+            _LOGGER.warning("Login before a command failed: %s", err)
+            return False
+
+    def _send_command(
+        self, build_envelope: Callable[[], str], what: str, *, resend: bool
+    ) -> tuple[ElementTree.Element | None, CommandOutcome]:
+        """Send a command with a valid session; return (answer, outcome).
+
+        `build_envelope` is called for every request, because the envelope
+        carries the session id and a new login changes it.
+
+        An LGMG-* answer means the web server refused the command for lack of
+        a session. The session is dropped either way, so the next request logs
+        in again. With `resend`, the command is sent ONCE more after a new
+        login: that is for SETVALUE and GETVALUE only. The SAI2 services are
+        never sent twice from here - a command to the control unit that may
+        or may not have been taken must not be repeated on a guess.
+
+        That an LGMG-refused command was not executed is inferred from what
+        the code means, not observed: none of the writes measured on the plant
+        ever got one.
+        """
+        if not self._ensure_session():
+            _LOGGER.warning("%s not sent: no session with the web server", what)
+            return None, CommandOutcome(None, not_sent=True)
+
+        resent = False
+        while True:
+            sent_at = time.monotonic()
+            response = self._request_vimar_soap(build_envelope())
+            if response is None or response is False:
+                return None, CommandOutcome(None, resent, sent_at)
+
+            result = response.find(".//result")
+            code = (result.text or "").strip() if result is not None else None
+            if code is None or not code.startswith(SESSION_EXPIRED_PREFIX):
+                return response, CommandOutcome(code, resent, sent_at)
+
+            self._connection.invalidate_session()
+            if not resend or resent:
+                _LOGGER.warning(
+                    "%s refused by the web server for lack of a session (result=%s)%s",
+                    what,
+                    code,
+                    ", also after a new login: given up" if resent else "; not sent again",
+                )
+                return response, CommandOutcome(code, resent, sent_at)
+
+            _LOGGER.warning(
+                "%s refused by the web server for lack of a session (result=%s): "
+                "logging in again and sending it once more",
+                what,
+                code,
+            )
+            if not self._ensure_session():
+                return response, CommandOutcome(code, resent, sent_at)
+            resent = True
+
+    def set_device_status(self, object_id, status, optionals="NO-OPTIONALS") -> CommandOutcome:
+        """Set status for one device; see CommandOutcome for what comes back.
+
+        It used to return the answer's payload run through the SQL row parser,
+        which is not what a SETVALUE answers with, and nobody read it: a write
+        the web server refused looked exactly like one it accepted.
+        """
         _LOGGER.debug(
             "set_device_status: sending SETVALUE idobject=%s value=%s optionals=%s",
             object_id,
             status,
             optionals,
         )
+        what = f"SETVALUE idobject={object_id} value={status}"
 
-        # By-me thermostats (states flagged SYNCDB by get_optionals_param) only
-        # propagate a SETVALUE to the PHYSICAL device if a live device session
-        # is open. The native web UI opens it by issuing a GETVALUE on the
-        # object right before the save; without it, the SETVALUE updates only
-        # the webserver database and never reaches the device (HA shows the new
-        # value but the thermostat keeps regulating to the old one). Priming the
-        # session with a GETVALUE first makes the SETVALUE reach the device.
-        # Confirmed on hardware (01945) 2026-05-31. Covers/lights use
-        # NO-OPTIONALS and are unaffected.
+        # States flagged SYNCDB by get_optionals_param get a GETVALUE on the
+        # object right before the write. It was introduced on 2026-05-31 for
+        # the thermostat setpoint, which has since moved to NO-OPTIONALS (see
+        # get_optionals_param): today it concerns 'unita' and the media player
+        # states only. Covers and thermostat writes are unaffected.
         if optionals == "SYNCDB":
             _LOGGER.debug(
                 "set_device_status: priming device session with GETVALUE idobject=%s",
                 object_id,
             )
-            self._request_vimar_soap(
-                self._build_runonelement(object_id, "0", "NO-OPTIONALS", "GETVALUE")
+            self._send_command(
+                lambda: self._build_runonelement(object_id, "0", "NO-OPTIONALS", "GETVALUE"),
+                f"GETVALUE idobject={object_id}",
+                resend=True,
             )
 
-        post = self._build_runonelement(object_id, status, optionals, "SETVALUE")
+        response, outcome = self._send_command(
+            lambda: self._build_runonelement(object_id, status, optionals, "SETVALUE"),
+            what,
+            resend=True,
+        )
+        if response is None:
+            if not outcome.not_sent:
+                _LOGGER.warning(
+                    "set_device_status: no/failed response for idobject=%s value=%s optionals=%s",
+                    object_id,
+                    status,
+                    optionals,
+                )
+            return outcome
 
-        response = self._request_vimar_soap(post)
-        if response is None or response is False:
-            _LOGGER.warning(
-                "set_device_status: no/failed response for idobject=%s value=%s optionals=%s",
-                object_id,
-                status,
-                optionals,
-            )
-            return None
-
-        result = response.find(".//result")
-        payload = response.find(".//payload")
         _LOGGER.debug(
-            "set_device_status: idobject=%s value=%s -> result=%s payload=%s",
+            "set_device_status: idobject=%s value=%s -> result=%s%s",
             object_id,
             status,
-            result.text if result is not None else "n/a",
-            payload.text if payload is not None else "n/a",
+            outcome.code,
+            " (sent again after a new login)" if outcome.resent else "",
         )
-        if payload is not None:
-            return parse_sql_payload(payload.text)
-        return None
+        if not outcome.accepted and not outcome.rejected:
+            _LOGGER.warning("%s answered with result=%s", what, outcome.code)
+        return outcome
 
     def set_sai2_status(self, command: int, area_index: int, pin: str) -> str | None:
-        """Send SAI2 alarm command via dedicated SOAP service.
+        """Send a SAI2 command to one area; see set_sai2_areas_status."""
+        return self.set_sai2_areas_status(command, [area_index], pin)
+
+    def set_sai2_areas_status(self, command: int, area_indexes: list[int], pin: str) -> str | None:
+        """Send one SAI2 command to one or more areas via the dedicated SOAP service.
+
+        <groups> is a bitmask, one bit per area, and the control unit carries
+        the command out on every area whose bit is set. Confirmed on hardware
+        on 2026-12-25: groups=00000111 armed (INT) and then disarmed three
+        areas with one PIN check and one command each time, and all three read
+        the new state 3.2 s after it.
 
         Uses service-vimarsai2allgroupsset, forwarding the PIN in each request.
         IMPORTANT (confirmed on hardware): this service returns DPCM-0000 even
@@ -239,7 +396,7 @@ class VimarLink:
 
         Args:
             command: 0=OFF (disarm), 1=ON, 2=INT, 3=PAR
-            area_index: 1-based area number (1, 2, 3, ...)
+            area_indexes: 1-based area numbers (1, 2, 3, ...)
             pin: SAI alarm PIN code (forwarded to the control unit)
 
         Returns:
@@ -247,41 +404,44 @@ class VimarLink:
             server gave no usable response.
         """
         # Build bitmask: area 1 = "00000001", area 2 = "00000010", etc.
-        bitmask = 1 << (area_index - 1)
+        bitmask = 0
+        for area_index in area_indexes:
+            bitmask |= 1 << (area_index - 1)
         groups_str = format(bitmask, "08b")
+        areas = ", ".join(str(area_index) for area_index in area_indexes)
 
-        post = (
-            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
-            '<soapenv:Body><service-vimarsai2allgroupsset xmlns="urn:xmethods-dpadws">'
-            f"<command>{command}</command>"
-            f"<groups>{groups_str}</groups>"
-            f"<pin>{pin}</pin>"
-            "<callsource>WEB-DOMUSPAD_SOAP</callsource>"
-            f"<sessionid>{self._session_id}</sessionid>"
-            "<waittime>10</waittime>"
-            "</service-vimarsai2allgroupsset></soapenv:Body></soapenv:Envelope>"
-        )
+        def envelope() -> str:
+            return (
+                '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+                '<soapenv:Body><service-vimarsai2allgroupsset xmlns="urn:xmethods-dpadws">'
+                f"<command>{xml_text(command)}</command>"
+                f"<groups>{groups_str}</groups>"
+                f"<pin>{xml_text(pin)}</pin>"
+                "<callsource>WEB-DOMUSPAD_SOAP</callsource>"
+                f"<sessionid>{self._session_id}</sessionid>"
+                "<waittime>10</waittime>"
+                "</service-vimarsai2allgroupsset></soapenv:Body></soapenv:Envelope>"
+            )
 
         _LOGGER.debug(
-            "SAI2 SOAP: command=%d groups=%s (area %d)",
+            "SAI2 SOAP: command=%d groups=%s (area %s)",
             command,
             groups_str,
-            area_index,
+            areas,
         )
 
-        response = self._request_vimar_soap(post)
-        if response is None or response is False:
+        # Never sent twice: see _send_command.
+        response, _outcome = self._send_command(
+            envelope, f"SAI2 command {command} on area {areas}", resend=False
+        )
+        if response is None:
             _LOGGER.error("SAI2: no response from server")
             return None
 
-        # Log full response for debugging
-        try:
-            from xml.etree import ElementTree
-
-            resp_str = ElementTree.tostring(response, encoding="unicode")
-            _LOGGER.debug("SAI2 SOAP response: %s", resp_str)
-        except Exception:
-            pass
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "SAI2 SOAP response: %s", ElementTree.tostring(response, encoding="unicode")
+            )
 
         # Parse the result code. "DPCM-0000" means the web server accepted the
         # request. NOTE (confirmed on real hardware): this service returns
@@ -291,9 +451,9 @@ class VimarLink:
         result_code = (result.text or "").strip() if result is not None else None
         if result_code != "DPCM-0000":
             _LOGGER.error(
-                "SAI2: command %d on area %d rejected, result=%s",
+                "SAI2: command %d on area %s rejected, result=%s",
                 command,
-                area_index,
+                areas,
                 result_code,
             )
         return result_code
@@ -340,18 +500,20 @@ class VimarLink:
 
     def _authenticate_sai2_once(self, pin: str) -> str | None:
         """Single service-vimarsai2authenticate call; returns the raw result code."""
-        post = (
-            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
-            '<soapenv:Body><service-vimarsai2authenticate xmlns="urn:xmethods-dpadws">'
-            "<payload>NO-PAYLOAD</payload><hashcode>NO-HASCHODE</hashcode>"
-            "<optionals>NO-OPTIONAL</optionals><callsource>WEB-DOMUSPAD_SOAP</callsource>"
-            f"<sessionid>{self._session_id}</sessionid><waittime>5</waittime>"
-            f"<pin>{pin}</pin>"
-            "</service-vimarsai2authenticate></soapenv:Body></soapenv:Envelope>"
-        )
 
-        response = self._request_vimar_soap(post)
-        if response is None or response is False:
+        def envelope() -> str:
+            return (
+                '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+                '<soapenv:Body><service-vimarsai2authenticate xmlns="urn:xmethods-dpadws">'
+                "<payload>NO-PAYLOAD</payload><hashcode>NO-HASCHODE</hashcode>"
+                "<optionals>NO-OPTIONAL</optionals><callsource>WEB-DOMUSPAD_SOAP</callsource>"
+                f"<sessionid>{self._session_id}</sessionid><waittime>5</waittime>"
+                f"<pin>{xml_text(pin)}</pin>"
+                "</service-vimarsai2authenticate></soapenv:Body></soapenv:Envelope>"
+            )
+
+        response, _outcome = self._send_command(envelope, "SAI2 authenticate", resend=False)
+        if response is None:
             _LOGGER.error("SAI2: no response from authenticate")
             return None
 
@@ -379,29 +541,20 @@ class VimarLink:
         """
         ok = 0
         for object_id in object_ids:
-            post = (
-                '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
-                '<soapenv:Body><service-runonelement xmlns="urn:xmethods-dpadws">'
-                "<payload>NO-PAYLOAD</payload>"
-                "<hashcode>NO-HASHCODE</hashcode>"
-                "<optionals>NO-OPTIONALS</optionals>"
-                "<callsource>WEB-DOMUSPAD_SOAP</callsource>"
-                f"<sessionid>{self._session_id}</sessionid><waittime>10</waittime>"
-                f"<idobject>{object_id}</idobject>"
-                "<operation>GETVALUE</operation>"
-                "</service-runonelement></soapenv:Body></soapenv:Envelope>"
+            response, outcome = self._send_command(
+                lambda oid=object_id: self._build_runonelement(
+                    oid, "NO-PAYLOAD", "NO-OPTIONALS", "GETVALUE"
+                ),
+                f"GETVALUE idobject={object_id}",
+                resend=True,
             )
-            response = self._request_vimar_soap(post)
-            if response is None or response is False:
+            if response is None:
                 continue
-            result = response.find(".//result")
-            if result is not None and (result.text or "").strip() == "DPCM-0000":
+            if outcome.accepted:
                 ok += 1
             else:
                 _LOGGER.debug(
-                    "request_value_refresh: GETVALUE on %s returned %s",
-                    object_id,
-                    None if result is None else result.text,
+                    "request_value_refresh: GETVALUE on %s returned %s", object_id, outcome.code
                 )
         return ok
 
@@ -527,7 +680,35 @@ class VimarLink:
         _LOGGER.debug("get_room_devices started - from %d to %d", start, start + limit)
 
         select = get_room_devices_query(self._room_ids, start, limit)
-        return self._generate_device_list(select, devices, only_update=True)
+        payload = self._request_vimar_sql(select)
+        if payload is None:
+            return None
+
+        # Rooms only. This pass used to go through _generate_device_list,
+        # which rebuilt every status dict from what the room query returned -
+        # ID and value, no range - so each device sitting in a room lost the
+        # status_range the discovery had read a moment before.
+        for row in payload:
+            device = devices.get(row["object_id"])
+            if device is not None:
+                self._assign_rooms(device, row.get("room_ids"))
+
+        return devices, len(payload)
+
+    def _assign_rooms(self, device: VimarDevice, room_ids_csv: str | None) -> None:
+        """Set a device's rooms from a comma-separated list of room IDs."""
+        if not room_ids_csv:
+            return
+        room_ids = []
+        room_names = []
+        for room_id in room_ids_csv.split(","):
+            if room_id and self._rooms and room_id in self._rooms:
+                room_ids.append(room_id)
+                room_names.append(self._rooms[room_id]["name"])
+
+        device["room_ids"] = room_ids
+        device["room_names"] = room_names
+        device["room_name"] = room_names[0] if room_names else ""
 
     def get_remote_devices(
         self,
@@ -561,7 +742,6 @@ class VimarLink:
         self,
         select: str,
         devices: dict[str, VimarDevice] | None = None,
-        only_update: bool = False,
     ):
         """Generate device list from SQL query."""
         if devices is None:
@@ -575,9 +755,6 @@ class VimarLink:
             object_id = device["object_id"]
 
             if object_id not in devices:
-                if only_update:
-                    continue
-
                 deviceItem: VimarDevice = {
                     "room_ids": [],
                     "room_names": [],
@@ -605,18 +782,7 @@ class VimarLink:
                         "status_range"
                     ]
 
-            if device["room_ids"] is not None and device["room_ids"] != "":
-                room_ids = []
-                room_names = []
-                for roomId in device["room_ids"].split(","):
-                    if roomId and self._rooms and roomId in self._rooms:
-                        room = self._rooms[roomId]
-                        room_ids.append(roomId)
-                        room_names.append(room["name"])
-
-                deviceItem["room_ids"] = room_ids
-                deviceItem["room_names"] = room_names
-                deviceItem["room_name"] = room_names[0] if room_names else ""
+            self._assign_rooms(deviceItem, device.get("room_ids"))
 
         return devices, len(payload)
 
@@ -867,11 +1033,14 @@ class VimarLink:
             except VimarApiError as err:
                 _LOGGER.warning("Re-login before SQL request failed: %s", err)
                 return None
-        select = (
-            select.replace("\r\n", " ")
-            .replace("\n", " ")
-            .replace('"', "&apos;")
-            .replace("'", "&apos;")
+        # One line, double quotes turned into single ones (as always), then
+        # escaped as XML text. Only the quotes used to be replaced, so a
+        # statement with <, > or & - a plain "WHERE ID < 100" through
+        # vimar.exec_vimar_sql - broke the envelope. For a statement without
+        # those characters the result is byte for byte what it was.
+        select = escape(
+            select.replace("\r\n", " ").replace("\n", " ").replace('"', "'"),
+            {"'": "&apos;"},
         )
 
         post = (
@@ -891,7 +1060,7 @@ class VimarLink:
         response = self._request_vimar_soap(post)
         if response is None:
             _LOGGER.warning("Unparseable response from SQL")
-            _LOGGER.info("Erroneous SQL: %s", select)
+            _LOGGER.info("Erroneous SQL: %.*s", LOG_EXCERPT, select)
             return None
 
         if response is False:
@@ -899,8 +1068,6 @@ class VimarLink:
 
         result = response.find(".//result")
         result_code = (result.text or "").strip() if result is not None else None
-        # Successful SQL responses carry result=DPCM-0000 in the <result> tag
-        # (the DBMG-000 code lives inside the payload's "Response:" line).
         # LGMG-* codes (e.g. LGMG-3019) mean the session expired server-side:
         # the payload is "Unknown-Payload" and unparseable, so drop the stale
         # session so the next coordinator cycle re-authenticates instead of
@@ -916,17 +1083,56 @@ class VimarLink:
 
         payload = response.find(".//payload")
         if payload is None:
-            _LOGGER.warning("Empty payload from SQL")
+            _LOGGER.warning("Empty payload from SQL (result=%s)", result_code)
             return None
 
-        parsed_data = parse_sql_payload(payload.text)
-        if parsed_data is None:
+        if result_code == SQL_RESULT_OK:
+            parsed_data = parse_sql_payload(payload.text)
+            if parsed_data is None:
+                # Neither the statement nor the envelope that carried it: the
+                # envelope holds the session id, a bearer credential, and this
+                # used to print both in a line users attach to issues.
+                _LOGGER.warning(
+                    "Received invalid data from SQL (result=%s): %.*r",
+                    result_code,
+                    LOG_EXCERPT,
+                    payload.text,
+                )
+            return parsed_data
+
+        # <result> is looked at BEFORE the payload. A refused request carries
+        # its reason there and a payload that is not rows at all - on the plant,
+        # 2026-10-05: <result>DBMG-308</result> with the literal payload
+        # "Unknown-Payload". That used to be handed to the row parser, which
+        # failed on it and logged a parse error, never naming the refusal.
+        #
+        # SQL_RESULT_OK is confirmed on one plant and one firmware (see its
+        # definition), and rejecting what another firmware answers would fail
+        # every poll. So a code that is not the known one fails the query ONLY
+        # when the payload cannot be read either; with readable rows it is
+        # reported, once per code, and the rows are used.
+        parsed = read_sql_payload(payload.text)
+        if parsed.rows is None:
             _LOGGER.warning(
-                "Received invalid data from SQL: %s from post: %s",
-                ElementTree.tostring(response, encoding="unicode"),
-                post,
+                "SQL request refused by the web server (result=%s, payload %.*r)",
+                result_code,
+                LOG_EXCERPT,
+                payload.text,
             )
-        return parsed_data
+            return None
+
+        if result_code not in self._reported_sql_results:
+            self._reported_sql_results.add(result_code)
+            _LOGGER.warning(
+                "SQL answer with an unexpected result code %.*r (known: %s) but "
+                "readable rows: they are used as received. Logged once per code. "
+                "Please report it",
+                LOG_EXCERPT,
+                result_code,
+                SQL_RESULT_OK,
+            )
+        report_response_line(parsed.response_line)
+        return parsed.rows
 
     def _request_vimar_soap(self, post: str):
         """Execute SOAP request."""

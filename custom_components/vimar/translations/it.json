@@ -39,6 +39,11 @@
     }
   },
   "entity": {
+    "alarm_control_panel": {
+      "all_areas": {
+        "name": "Tutte le aree"
+      }
+    },
     "climate": {
       "vimar_climate": {
         "state_attributes": {
