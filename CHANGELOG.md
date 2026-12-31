@@ -10,6 +10,43 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.M.
 
 ---
 
+## [2026.11.1] - 2026-12-31
+
+> Stable release. It contains everything from the `2026.11.1b0` and
+> `2026.11.1b1` pre-releases; their entries are kept below with the details.
+> No change to the existing entity_ids and unique_ids, and Home Assistant
+> 2026.8 and later keep working (`hacs.json` still requires 2026.8.0).
+> Restart Home Assistant fully after installing.
+>
+> **Not tried on the plant:** how long a sounding siren takes to stop with the
+> "All areas" panel, and the paths listed under `2026.11.1b1` as covered by
+> tests only.
+>
+> **Known and not fixed:** choosing a colour for an RGB light
+> (`CH_Dimmer_RGB`) sends nothing.
+
+### Added
+
+- **SAI2 alarm: an "All areas" panel** that arms or disarms every area with one command. It exists only with two or more areas. Arming and disarming from the panel were tried on the plant on 2026-12-25.
+  - The PIN must be enabled on every area, including the PIN used by automations.
+  - An action that targets the "SAI Alarm" device, or every alarm panel, now includes this panel too: target the new panel alone instead.
+  - If the panel is missing after the update, look for it among the disabled entities: Home Assistant adds it disabled when "Enable newly added entities" is off in the system options of the integration.
+
+### Fixed
+
+- **Covers (time-based position):** a command sent while the cover is already moving the same way is no longer ignored, and `set_cover_position` 0 or 100 always runs to the end stop. The tracking follows a command that was refused or accepted only at the second attempt.
+- **Commands:** none is sent without a session any more. One refused for an expired session is sent once more after a new login (never for the alarm); if that fails too, a warning says so and the entity goes back to its previous value.
+- **Web server that stops answering:** a single failed poll keeps the last values; after three in a row, or 45 seconds, the entities become unavailable.
+- **SQL answers:** a refused request is reported with its code, one malformed row no longer discards the others, and the session id is no longer written to the log.
+- **Discovery:** devices placed in a room keep the range of their statuses, and the pages have a defined order.
+
+### Changed
+
+- **The "Connection" sensor** goes off at the first failed poll and no longer when a session is renewed. Renaming its entity_id no longer removes and re-adds it on Home Assistant 2026.11.
+- **`vimarlink` as a library:** `VimarLink.set_device_status()` returns a `CommandOutcome`; read `.accepted` or `.rejected`.
+
+---
+
 ## [2026.11.1b1] - 2026-12-25
 
 > **Beta.** Includes everything in `2026.11.1b0`. Adds an **"All areas"**
