@@ -130,7 +130,7 @@ def _coordinator(slim_results):
 # --- the outage -------------------------------------------------------------
 
 READ_TIMEOUT = Exception(
-    "HTTPSConnectionPool(host='192.168.1.110', port=443): Read timed out. (read timeout=7)"
+    "HTTPSConnectionPool(host='192.0.2.10', port=443): Read timed out. (read timeout=7)"
 )
 
 
@@ -502,7 +502,7 @@ def test_a_rejected_login_is_an_auth_error():
 def test_a_connection_error_mentioning_401_is_not_an_auth_error():
     coordinator = _coordinator(slim_results=[])
     error = VimarConnectionError(
-        "Error during login: HTTPSConnectionPool(host='192.168.1.110', port=4010): "
+        "Error during login: HTTPSConnectionPool(host='192.0.2.10', port=4010): "
         "Max retries exceeded"
     )
 
